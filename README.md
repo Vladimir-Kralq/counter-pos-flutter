@@ -13,9 +13,16 @@ Built in **Android Studio** with **Flutter** and **Dart**: one codebase for Andr
 - **Android:** Kotlin, Gradle (Kotlin DSL), Java 17
 - **Integrations:** ERPNext REST API, Datecs fiscal device, printing
 
-## My contribution
+## What I built
 
-Team project. I redesigned the catalog and navigation.
+This was a team project. I redesigned the product catalog and its navigation.
+
+- **Category tabs:** one compact row that scrolls by touch, mouse wheel or dragging, and keeps the selected tab in view.
+- **Subcategories:** a dropdown next to the tabs, with a layout measured against the real width of the panel.
+- **Fixed header:** search and categories stay in place while only the product grid scrolls. The grid returns to the top when the category changes.
+- **Search setting:** the search field can be shown or hidden, and the choice is saved between restarts.
+- **Navigation rail:** an updated side menu.
+- **Tests:** widget tests for the view modes, scrolling, category selection, resizing and the saved setting.
 
 ## Note
 
