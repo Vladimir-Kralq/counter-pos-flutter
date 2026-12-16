@@ -24,6 +24,14 @@ This was a team project. I redesigned the product catalog and its navigation.
 - **Navigation rail:** an updated side menu.
 - **Tests:** widget tests for the view modes, scrolling, category selection, resizing and the saved setting.
 
+## Code in this repository
+
+[`catalog-redesign.patch`](changes/catalog-redesign.patch) contains the changes from my commit, including the widget tests. It is not a complete app and does not run on its own.
+
+How to read it: lines that start with `+` are mine. Lines that start with `-` or with a space are the team's existing code, shown only for context.
+
+I left out the generated translation files and replaced one category name. The comments are partly in Bulgarian, as in the original project.
+
 ## Note
 
-The project belongs to the company and works with an internal ERP, so the code is not published and the app cannot run outside the company network. This page contains no customer data, access keys or internal addresses.
+The project belongs to the company and works with an internal ERP. The rest of the code is not published. This repository contains no customer data, access keys or internal addresses.

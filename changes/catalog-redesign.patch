@@ -1,0 +1,1803 @@
+diff --git a/lib/entities/product/model/product_provider.dart b/lib/entities/product/model/product_provider.dart
+index b2803ea..cad9f04 100644
+--- a/lib/entities/product/model/product_provider.dart
++++ b/lib/entities/product/model/product_provider.dart
+@@ -144,6 +144,9 @@ class ProductProvider extends ChangeNotifier {
+   /// Пътят до нивото в [groups], от първото ниво надолу; празен на първото.
+   List<String> get groupPath => _tree.levelFor(_selectedGroup).path;
+ 
++  /// The existing catalog hierarchy, exposed for category navigation.
++  PosGroupTree get groupTree => _tree;
++
+   PosGroupTree _tree = PosGroupTree.empty;
+ 
+   /// Колко е продаден артикулът през последните дни (`item_sales_rank`).
+diff --git a/lib/features/product_catalog/ui/product_catalog_section.dart b/lib/features/product_catalog/ui/product_catalog_section.dart
+index 07a445a..c97fc3a 100644
+--- a/lib/features/product_catalog/ui/product_catalog_section.dart
++++ b/lib/features/product_catalog/ui/product_catalog_section.dart
+@@ -1,5 +1,4 @@
+ import 'package:flutter/material.dart';
+-import 'package:flutter/scheduler.dart';
+ import 'package:pos/entities/product/index.dart';
+ import 'package:pos/features/product_catalog/ui/product_grid.dart';
+ import 'package:pos/features/product_catalog/ui/product_group_selector.dart';
+@@ -8,35 +7,46 @@ import 'package:pos/shared/providers/index.dart';
+ import 'package:pos/shared/ui/catalog/index.dart';
+ import 'package:provider/provider.dart';
+ 
+-/// Артикулите: търсене отгоре, групите под него, решетката отдолу.
+-///
+-/// Търсенето може да е скрито от настройките
+-/// ([ItemViewProvider.productSearchShown], 19.10.2026). Тогава групите са
+-/// най-горе и вземат мястото му — до три реда хапчета вместо два.
++/// Fixed search and category controls above the independently scrolling grid.
+ class ProductCatalogSection extends StatelessWidget {
+   const ProductCatalogSection({super.key});
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final shown = context.select<ItemViewProvider, bool>(
+-      (view) => view.productSearchShown,
+-    );
+-    if (!shown) _dropSearchQuery(context);
+-
+-    return PosCatalogPanel(
+-      search: shown ? const ProductSearch() : null,
+-      groups: ProductGroupSelector(maxRows: shown ? 2 : 3),
+-      grid: const ProductGrid(),
++    return const PosCatalogPanel.sections(
++      header: _CatalogHeader(),
++      grid: ProductGrid(),
+     );
+   }
++}
++
++/// This entire region is a non-scrolling sibling of ProductGrid.
++/// Its measured height includes the optional subcategory dropdown.
++class _CatalogHeader extends StatelessWidget {
++  const _CatalogHeader();
+ 
+-  /// Написаното преди скриването на полето иначе би филтрирало решетката
+-  /// без начин да се изчисти.
+-  void _dropSearchQuery(BuildContext context) {
+-    final products = context.read<ProductProvider>();
+-    if (products.searchQuery.isEmpty) return;
+-    SchedulerBinding.instance.addPostFrameCallback(
+-      (_) => products.updateSearchQuery(''),
++  @override
++  Widget build(BuildContext context) {
++    final shown = context.select<ItemViewProvider, bool>(
++      (view) => view.productSearchShown,
++    );
++    if (!shown && context.read<ProductProvider>().searchQuery.isNotEmpty) {
++      // Notify product consumers after layout, rather than mutating their
++      // provider during this build. Recheck in case Shown was selected again.
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        if (context.mounted &&
++            !context.read<ItemViewProvider>().productSearchShown) {
++          context.read<ProductProvider>().updateSearchQuery('');
++        }
++      });
++    }
++    return Column(
++      mainAxisSize: MainAxisSize.min,
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        if (shown) const ProductSearch(),
++        const ProductGroupSelector(),
++      ],
+     );
+   }
+ }
+diff --git a/lib/features/product_catalog/ui/product_grid.dart b/lib/features/product_catalog/ui/product_grid.dart
+index b717419..9b376aa 100644
+--- a/lib/features/product_catalog/ui/product_grid.dart
++++ b/lib/features/product_catalog/ui/product_grid.dart
+@@ -12,9 +12,52 @@ import 'package:provider/provider.dart';
+ 
+ /// Артикулите — плочки, дребни плочки или списък, според избрания изглед.
+ /// Решетката е общата с „Склад“ ([PosTileGrid]).
+-class ProductGrid extends StatelessWidget {
++class ProductGrid extends StatefulWidget {
+   const ProductGrid({super.key});
+ 
++  @override
++  State<ProductGrid> createState() => _ProductGridState();
++}
++
++class _ProductGridState extends State<ProductGrid> {
++  final _controller = ScrollController(keepScrollOffset: false);
++  ProductProvider? _products;
++  String? _selectedGroup;
++  bool _wasLoading = false;
++
++  @override
++  void didChangeDependencies() {
++    super.didChangeDependencies();
++    final products = context.read<ProductProvider>();
++    if (identical(products, _products)) return;
++    _products?.removeListener(_onProductsChanged);
++    _products = products;
++    _selectedGroup = products.selectedGroup;
++    _wasLoading = products.isLoading;
++    products.addListener(_onProductsChanged);
++  }
++
++  void _onProductsChanged() {
++    final group = _products!.selectedGroup;
++    final loading = _products!.isLoading;
++    final startedLoading = loading && !_wasLoading;
++    _wasLoading = loading;
++    if (group == _selectedGroup && !startedLoading) return;
++    _selectedGroup = group;
++    // Reset before the next category or reloaded catalog is laid out. A quick
++    // reload can finish between frames without ever detaching the GridView,
++    // so keepScrollOffset:false alone cannot clear its existing position.
++    // Do not defer this until after a frame with the previous offset.
++    if (_controller.hasClients) _controller.jumpTo(0);
++  }
++
++  @override
++  void dispose() {
++    _products?.removeListener(_onProductsChanged);
++    _controller.dispose();
++    super.dispose();
++  }
++
+   /// Дали подсказката за теглената стока вече е показвана. Веднъж на пускане:
+   /// касиерът я научава първия път и не му трябва при всяко парче сирене.
+   static bool _warnedAboutDefaultQuantity = false;
+@@ -54,6 +97,10 @@ class ProductGrid extends StatelessWidget {
+ 
+         if (mode == ItemViewMode.list) {
+           return ListView.separated(
++            controller: _controller,
++            primary: false,
++            shrinkWrap: false,
++            clipBehavior: Clip.hardEdge,
+             padding: const EdgeInsets.all(PosDimens.gap),
+             itemCount: visible.length,
+             separatorBuilder: (_, _) => const SizedBox(height: PosDimens.gap),
+@@ -74,6 +121,7 @@ class ProductGrid extends StatelessWidget {
+         // Но никога по-ниска, отколкото трябва на името, цената и
+         // наличността — иначе текстът се реже.
+         return PosTileGrid(
++          controller: _controller,
+           target: compact ? PosDimens.tileTargetSm : PosDimens.tileTarget,
+           gap: compact ? PosDimens.gapXs : PosDimens.gap,
+           tileHeight: (width) => math.max(
+diff --git a/lib/features/product_catalog/ui/product_group_selector.dart b/lib/features/product_catalog/ui/product_group_selector.dart
+index 49ac626..9289661 100644
+--- a/lib/features/product_catalog/ui/product_group_selector.dart
++++ b/lib/features/product_catalog/ui/product_group_selector.dart
+@@ -1,34 +1,190 @@
++import 'dart:math' as math;
++
+ import 'package:flutter/material.dart';
+ import 'package:pos/entities/product/index.dart';
+ import 'package:pos/shared/l10n/index.dart';
+ import 'package:pos/shared/ui/catalog/index.dart';
++import 'package:pos/shared/ui/theme/index.dart';
+ import 'package:provider/provider.dart';
+ 
+-/// Групите на продажбата като хапчета ([PosGroupChips]) под търсенето — едно
+-/// ниво от дървото на групите, с пътя до него ([ProductProvider.groupPath]).
+-///
+-/// Групите идват от самия каталог ([ProductProvider.groups]) — тези, в които
+-/// има свалени артикули. Навремето бяха отделен списък (константа, после кеш
+-/// от профила), който можеше да се размине с каталога, и всяко хапче
+-/// свеждаше решетката до нула артикула.
+-///
+-/// [maxRows] — колко реда хапчета се събират преди превъртане.
++/// Fixed category navigation measured against the actual panel width.
+ class ProductGroupSelector extends StatelessWidget {
+   final int maxRows;
+ 
+   const ProductGroupSelector({super.key, this.maxRows = 2});
+ 
++  double _dropdownWidth(BuildContext context, String allProductsLabel) {
++    final painter = TextPainter(
++      text: TextSpan(text: allProductsLabel, style: context.type.titleSmall),
++      textDirection: Directionality.of(context),
++      textScaler: MediaQuery.textScalerOf(context),
++      locale: Localizations.maybeLocaleOf(context),
++      maxLines: 1,
++    )..layout();
++    final width = painter.width;
++    painter.dispose();
++    // The closed field has one stable width for every branch. Long selected
++    // labels use ellipsis; hidden menu items must not change the row layout.
++    // Text, dropdown icon, internal padding and space between text and icon.
++    return (width + 24 + PosDimens.gapMd * 2 + PosDimens.gap).clamp(
++      180.0,
++      300.0,
++    );
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     return Consumer<ProductProvider>(
+-      builder: (context, products, child) => PosGroupChips(
+-        groups: products.groups,
+-        path: products.groupPath,
+-        allLabel: AppLocalizations.of(context)!.catalogAllGroups,
+-        selected: products.selectedGroup,
+-        onSelect: products.selectGroup,
+-        maxRows: maxRows,
+-      ),
++      builder: (context, products, child) {
++        final tree = products.groupTree;
++        final path = tree.pathTo(products.selectedGroup);
++        final main = path.isEmpty ? null : path.first;
++        // Presentation exception requested for this existing catalog branch.
++        final wideSubcategories = main == 'Основна';
++        final descendants = <String>[];
++        void visit(String group) {
++          for (final child in tree.childrenOf(group)) {
++            descendants.add(child);
++            visit(child);
++          }
++        }
++
++        if (main != null) visit(main);
++        final l10n = AppLocalizations.of(context)!;
++        final pos = context.pos;
++        final tabs = PosGroupChips(
++          groups: tree.top,
++          allLabel: l10n.catalogAllGroups,
++          selected: main,
++          showAll: true,
++          toggleSelection: false,
++          onSelect: products.selectGroup,
++        );
++        if (descendants.isEmpty) return tabs;
++        final labels = {
++          for (final group in descendants)
++            group: tree.pathTo(group).skip(1).join(' › '),
++        };
++        // Reserve enough viewport for one complete main-category tab, not
++        // the summed extent of the horizontally scrollable content. Use the
++        // same capacity for every selection so switching branches is stable.
++        final minimumTabsWidth = [l10n.catalogAllGroups, ...tree.top]
++            .map((label) => PosGroupChips.requiredWidth(context, [label]))
++            .reduce(math.max)
++            .ceilToDouble();
++        final desiredDropdownWidth = _dropdownWidth(
++          context,
++          l10n.catalogAllProducts,
++        );
++
++        return LayoutBuilder(
++          builder: (context, constraints) {
++            final dropdownWidth = math.min(
++              wideSubcategories ? constraints.maxWidth : desiredDropdownWidth,
++              math.max(0.0, constraints.maxWidth - PosDimens.gap * 2),
++            );
++            final inline =
++                !wideSubcategories &&
++                minimumTabsWidth + dropdownWidth + PosDimens.gap * 2 <=
++                    constraints.maxWidth;
++            final dropdown = Padding(
++              padding: const EdgeInsets.all(PosDimens.gap),
++              child: SizedBox(
++                width: dropdownWidth,
++                child: DecoratedBox(
++                  decoration: BoxDecoration(
++                    color: pos.surface,
++                    borderRadius: PosDimens.brSm,
++                    border: Border.all(color: pos.border),
++                  ),
++                  child: Padding(
++                    padding: wideSubcategories
++                        ? EdgeInsets.zero
++                        : const EdgeInsets.symmetric(
++                            horizontal: PosDimens.gapMd,
++                          ),
++                    child: DropdownButtonHideUnderline(
++                      child: DropdownButton<String>(
++                        value: products.selectedGroup,
++                        isExpanded: true,
++                        itemHeight: wideSubcategories ? null : PosDimens.touch,
++                        menuWidth: wideSubcategories ? dropdownWidth : null,
++                        padding: wideSubcategories
++                            ? const EdgeInsets.symmetric(
++                                horizontal: PosDimens.gapMd,
++                              )
++                            : null,
++                        menuMaxHeight: 320,
++                        borderRadius: PosDimens.brSm,
++                        dropdownColor: pos.surface,
++                        iconEnabledColor: pos.accent,
++                        style: context.type.titleSmall?.copyWith(
++                          color: pos.text,
++                        ),
++                        items: [
++                          DropdownMenuItem(
++                            value: main,
++                            child: Padding(
++                              padding: EdgeInsets.symmetric(
++                                vertical: wideSubcategories ? PosDimens.gap : 0,
++                              ),
++                              child: Text(
++                                l10n.catalogAllProducts,
++                                maxLines: wideSubcategories ? 2 : 1,
++                                overflow: wideSubcategories
++                                    ? TextOverflow.clip
++                                    : TextOverflow.ellipsis,
++                              ),
++                            ),
++                          ),
++                          for (final group in descendants)
++                            DropdownMenuItem(
++                              value: group,
++                              child: Padding(
++                                padding: EdgeInsets.symmetric(
++                                  vertical: wideSubcategories
++                                      ? PosDimens.gap
++                                      : 0,
++                                ),
++                                child: Text(
++                                  labels[group]!,
++                                  maxLines: wideSubcategories ? 2 : 1,
++                                  overflow: wideSubcategories
++                                      ? TextOverflow.clip
++                                      : TextOverflow.ellipsis,
++                                ),
++                              ),
++                            ),
++                        ],
++                        onChanged: products.selectGroup,
++                      ),
++                    ),
++                  ),
++                ),
++              ),
++            );
++            // Keep tabs in the same slot across resizing so their controller
++            // and selected-item visibility survive the change between layouts.
++            return Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.stretch,
++              children: [
++                Row(
++                  children: [
++                    Expanded(child: tabs),
++                    if (inline) dropdown,
++                  ],
++                ),
++                if (!inline)
++                  Align(
++                    alignment: AlignmentDirectional.centerStart,
++                    child: dropdown,
++                  ),
++              ],
++            );
++          },
++        );
++      },
+     );
+   }
+ }
+diff --git a/lib/shared/l10n/app_bg.arb b/lib/shared/l10n/app_bg.arb
+index eb564a4..238a135 100644
+--- a/lib/shared/l10n/app_bg.arb
++++ b/lib/shared/l10n/app_bg.arb
+@@ -649,6 +649,7 @@
+   "stockRequestTitle": "Заявка към склад",
+   "stockSwapWarehouses": "Размени складовете",
+   "catalogAllGroups": "Всички",
++  "catalogAllProducts": "Всички продукти",
+   "stockSearchItem": "Търси артикул по име или код",
+   "stockNoLines": "Докоснете артикул отляво, за да го добавите.",
+   "stockSubmitRequest": "Изпрати заявката",
+diff --git a/lib/shared/l10n/app_en.arb b/lib/shared/l10n/app_en.arb
+index a7efe51..6691c43 100644
+--- a/lib/shared/l10n/app_en.arb
++++ b/lib/shared/l10n/app_en.arb
+@@ -1975,6 +1975,7 @@
+     "description": "Swaps the source and target warehouse"
+   },
+   "catalogAllGroups": "All",
++  "catalogAllProducts": "All products",
+   "@catalogAllGroups": {
+     "description": "First step of the item group path: back to all items"
+   },
+diff --git a/lib/shared/ui/catalog/pos_catalog_panel.dart b/lib/shared/ui/catalog/pos_catalog_panel.dart
+index 8ff3b9e..eaf8968 100644
+--- a/lib/shared/ui/catalog/pos_catalog_panel.dart
++++ b/lib/shared/ui/catalog/pos_catalog_panel.dart
+@@ -12,7 +12,8 @@ import 'package:pos/shared/ui/theme/index.dart';
+ /// празното място се дава на следващото.
+ class PosCatalogPanel extends StatelessWidget {
+   final Widget? search;
+-  final Widget groups;
++  final Widget? groups;
++  final Widget? header;
+   final Widget grid;
+ 
+   const PosCatalogPanel({
+@@ -20,7 +21,15 @@ class PosCatalogPanel extends StatelessWidget {
+     this.search,
+     required this.groups,
+     required this.grid,
+-  });
++  }) : header = null;
++
++  /// A fixed header and a single, independently scrolling product viewport.
++  const PosCatalogPanel.sections({
++    super.key,
++    required Widget this.header,
++    required this.grid,
++  }) : search = null,
++       groups = null;
+ 
+   @override
+   Widget build(BuildContext context) {
+@@ -40,13 +49,32 @@ class PosCatalogPanel extends StatelessWidget {
+       ),
+       child: ClipRRect(
+         borderRadius: PosDimens.brLg,
+-        child: Column(
+-          crossAxisAlignment: CrossAxisAlignment.stretch,
+-          children: [
+-            ?search,
+-            groups,
+-            Expanded(child: grid),
+-          ],
++        child: PrimaryScrollController.none(
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              Material(
++                key: const ValueKey('catalog-fixed-header'),
++                color: pos.bg,
++                clipBehavior: Clip.hardEdge,
++                child:
++                    header ??
++                    Column(
++                      mainAxisSize: MainAxisSize.min,
++                      crossAxisAlignment: CrossAxisAlignment.stretch,
++                      children: [?search, ?groups],
++                    ),
++              ),
++              Expanded(
++                child: Material(
++                  key: const ValueKey('catalog-product-viewport'),
++                  color: pos.bg,
++                  clipBehavior: Clip.hardEdge,
++                  child: grid,
++                ),
++              ),
++            ],
++          ),
+         ),
+       ),
+     );
+diff --git a/lib/shared/ui/catalog/pos_group_chips.dart b/lib/shared/ui/catalog/pos_group_chips.dart
+index a43ebca..c4f6f7f 100644
+--- a/lib/shared/ui/catalog/pos_group_chips.dart
++++ b/lib/shared/ui/catalog/pos_group_chips.dart
+@@ -10,22 +10,41 @@ import 'package:pos/shared/ui/theme/index.dart';
+ /// и групите до това ниво, всяка натисната връща към себе си. На първото
+ /// ниво път няма.
+ ///
+-/// Хапчетата се пренасят на нов ред, вместо да бягат настрани: един дълъг
+-/// ред, който се влачи, крие половината групи. Два реда се побират цели и
+-/// нищо не се скролва. Чак когато и два реда не стигат, лентата става
+-/// вертикално плъзгаща се — със скролбар, за да личи, че има още.
++/// Компактен хоризонтален ред с табове, превъртащ се с докосване,
++/// мишка или тракпад. Скролбарът обозначава наличието на още категории.
+ ///
+ /// Без избрана група решетката показва всичко, а избраната се отменя с второ
+ /// натискане върху нея ([onSelect] с групата над нея или `null`). Една
+ /// група на първото ниво не филтрира нищо, затова редът изчезва.
+ ///
+-/// [maxRows] е колко реда се събират, преди лентата да се плъзга: два под
+-/// търсенето, три там, където търсене няма и групите вземат мястото му.
++/// [maxRows] е запазен за съвместимост с използващите компонента екрани.
+ class PosGroupChips extends StatefulWidget {
++  /// Uses the same typography and padding as _GroupChip, including scaling.
++  static double requiredWidth(BuildContext context, Iterable<String> labels) {
++    var width = PosDimens.gap * 2;
++    for (final label in labels) {
++      final painter = TextPainter(
++        text: TextSpan(
++          text: label,
++          style: context.type.titleSmall?.copyWith(fontWeight: FontWeight.w600),
++        ),
++        textDirection: Directionality.of(context),
++        textScaler: MediaQuery.textScalerOf(context),
++        locale: Localizations.maybeLocaleOf(context),
++        maxLines: 1,
++      )..layout();
++      width += painter.width + PosDimens.gapMd * 2 + PosDimens.gapXs;
++      painter.dispose();
++    }
++    return width;
++  }
++
+   final List<String> groups;
+   final String? selected;
+   final ValueChanged<String?> onSelect;
+   final int maxRows;
++  final bool showAll;
++  final bool toggleSelection;
+ 
+   /// Пътят до това ниво, от първото надолу ([PosGroupLevel.path]).
+   final List<String> path;
+@@ -41,6 +60,8 @@ class PosGroupChips extends StatefulWidget {
+     required this.allLabel,
+     this.path = const [],
+     this.maxRows = 2,
++    this.showAll = false,
++    this.toggleSelection = true,
+   });
+ 
+   /// Групата над това ниво — към нея води второто натискане на избраната.
+@@ -51,12 +72,42 @@ class PosGroupChips extends StatefulWidget {
+ }
+ 
+ class _PosGroupChipsState extends State<PosGroupChips> {
+-  /// Докъде расте лентата: [PosGroupChips.maxRows] реда хапчета и
+-  /// разстоянието между тях. Съдържание под тази височина не се скролва.
+-  double get _maxHeight =>
+-      widget.maxRows * PosDimens.touch + (widget.maxRows - 1) * PosDimens.gap;
+-
+   final ScrollController _controller = ScrollController();
++  final _selectedKey = GlobalKey();
++  final _viewportKey = GlobalKey();
++  bool _revealScheduled = false;
++  double? _lastWidth;
++  String? _lastSelection;
++
++  void _revealSelection() {
++    if (_revealScheduled) return;
++    _revealScheduled = true;
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      _revealScheduled = false;
++      if (!mounted || !_controller.hasClients) return;
++      final target = _selectedKey.currentContext?.findRenderObject();
++      final viewport = _viewportKey.currentContext?.findRenderObject();
++      if (target is! RenderBox || viewport is! RenderBox || !target.hasSize) {
++        return;
++      }
++      final start = target.localToGlobal(Offset.zero, ancestor: viewport).dx;
++      final end = start + target.size.width;
++      final delta = start < 0
++          ? start
++          : end > viewport.size.width
++          ? end - viewport.size.width
++          : 0.0;
++      if (delta == 0) return;
++      _controller.animateTo(
++        (_controller.offset + delta).clamp(
++          0.0,
++          _controller.position.maxScrollExtent,
++        ),
++        duration: const Duration(milliseconds: 180),
++        curve: Curves.easeOutCubic,
++      );
++    });
++  }
+ 
+   @override
+   void dispose() {
+@@ -67,46 +118,84 @@ class _PosGroupChipsState extends State<PosGroupChips> {
+   @override
+   Widget build(BuildContext context) {
+     final pos = context.pos;
+-    if (widget.path.isEmpty && widget.groups.length < 2) {
++    if (!widget.showAll && widget.path.isEmpty && widget.groups.length < 2) {
+       return const SizedBox.shrink();
+     }
+ 
+-    return Container(
+-      padding: const EdgeInsets.all(PosDimens.gap),
+-      decoration: BoxDecoration(
+-        border: Border(bottom: BorderSide(color: pos.border)),
+-      ),
+-      child: ConstrainedBox(
+-        constraints: BoxConstraints(maxHeight: _maxHeight),
+-        child: ScrollConfiguration(
+-          // Каса с тъчскрийн се влачи с пръст, а на бюро — с мишка.
+-          // По подразбиране Flutter дава влаченето само на пръста.
+-          behavior: ScrollConfiguration.of(context).copyWith(
+-            dragDevices: {
+-              PointerDeviceKind.touch,
+-              PointerDeviceKind.mouse,
+-              PointerDeviceKind.stylus,
+-              PointerDeviceKind.trackpad,
+-            },
+-            scrollbars: false,
++    return LayoutBuilder(
++      builder: (context, constraints) {
++        if (_lastWidth != constraints.maxWidth ||
++            _lastSelection != widget.selected) {
++          _lastWidth = constraints.maxWidth;
++          _lastSelection = widget.selected;
++          _revealSelection();
++        }
++        return Container(
++          padding: const EdgeInsets.all(PosDimens.gap),
++          decoration: BoxDecoration(
++            border: Border(bottom: BorderSide(color: pos.border)),
+           ),
+-          child: Scrollbar(
+-            controller: _controller,
+-            // Скролбарът се рисува само когато редовете са препълнени:
+-            // при по-малко групи няма какво да се скролва.
+-            thumbVisibility: true,
+-            child: SingleChildScrollView(
+-              controller: _controller,
+-              child: Wrap(
+-                spacing: PosDimens.gap,
+-                runSpacing: PosDimens.gap,
+-                crossAxisAlignment: WrapCrossAlignment.center,
+-                children: [..._crumbs(), ..._chips()],
++          child: SizedBox(
++            key: _viewportKey,
++            height: PosDimens.touch,
++            child: ScrollConfiguration(
++              // Каса с тъчскрийн се влачи с пръст, а на бюро — с мишка.
++              // По подразбиране Flutter дава влаченето само на пръста.
++              behavior: ScrollConfiguration.of(context).copyWith(
++                dragDevices: {
++                  PointerDeviceKind.touch,
++                  PointerDeviceKind.mouse,
++                  PointerDeviceKind.stylus,
++                  PointerDeviceKind.trackpad,
++                },
++                scrollbars: false,
++              ),
++              child: Scrollbar(
++                controller: _controller,
++                thumbVisibility: true,
++                child: Listener(
++                  onPointerSignal: (event) {
++                    if (event is PointerScrollEvent &&
++                        event.scrollDelta.dy != 0 &&
++                        event.scrollDelta.dx == 0 &&
++                        _controller.hasClients &&
++                        _controller.position.maxScrollExtent > 0) {
++                      GestureBinding.instance.pointerSignalResolver.register(
++                        event,
++                        (_) => _controller.animateTo(
++                          (_controller.offset + event.scrollDelta.dy).clamp(
++                            0.0,
++                            _controller.position.maxScrollExtent,
++                          ),
++                          duration: const Duration(milliseconds: 180),
++                          curve: Curves.easeOutCubic,
++                        ),
++                      );
++                    }
++                  },
++                  child: SingleChildScrollView(
++                    controller: _controller,
++                    scrollDirection: Axis.horizontal,
++                    child: Row(
++                      children: [
++                        if (widget.showAll)
++                          _GroupChip(
++                            key: widget.selected == null ? _selectedKey : null,
++                            label: widget.allLabel,
++                            selected: widget.selected == null,
++                            onTap: () => widget.onSelect(null),
++                          ),
++                        ..._crumbs(),
++                        ..._chips(),
++                      ],
++                    ),
++                  ),
++                ),
+               ),
+             ),
+           ),
+-        ),
+-      ),
++        );
++      },
+     );
+   }
+ 
+@@ -135,16 +224,19 @@ class _PosGroupChipsState extends State<PosGroupChips> {
+   List<Widget> _chips() => [
+     for (final group in widget.groups)
+       _GroupChip(
++        key: widget.selected == group ? _selectedKey : null,
+         label: group,
+         selected: widget.selected == group,
+         onTap: () => widget.onSelect(
+-          widget.selected == group ? widget._levelOwner : group,
++          widget.toggleSelection && widget.selected == group
++              ? widget._levelOwner
++              : group,
+         ),
+       ),
+   ];
+ }
+ 
+-/// Звено от пътя: текст без рамка, избраното — като избрано хапче.
++/// Звено от пътя със същите визуални състояния като табовете.
+ class _Crumb extends StatelessWidget {
+   final String label;
+   final bool selected;
+@@ -158,29 +250,7 @@ class _Crumb extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
+-    if (selected) {
+-      return _GroupChip(label: label, selected: true, onTap: onTap);
+-    }
+-    final pos = context.pos;
+-    return InkWell(
+-      onTap: onTap,
+-      borderRadius: PosDimens.brPill,
+-      child: Container(
+-        height: PosDimens.touch,
+-        padding: const EdgeInsets.symmetric(horizontal: PosDimens.gap),
+-        child: Center(
+-          widthFactor: 1,
+-          child: Text(
+-            label,
+-            style: context.type.titleSmall?.copyWith(
+-              color: pos.text,
+-              decoration: TextDecoration.underline,
+-              decorationColor: pos.textDim,
+-            ),
+-          ),
+-        ),
+-      ),
+-    );
++    return _GroupChip(label: label, selected: selected, onTap: onTap);
+   }
+ }
+ 
+@@ -198,6 +268,7 @@ class _GroupChip extends StatelessWidget {
+   final VoidCallback onTap;
+ 
+   const _GroupChip({
++    super.key,
+     required this.label,
+     required this.selected,
+     required this.onTap,
+@@ -207,25 +278,48 @@ class _GroupChip extends StatelessWidget {
+   Widget build(BuildContext context) {
+     final pos = context.pos;
+ 
+-    return InkWell(
+-      onTap: onTap,
+-      borderRadius: PosDimens.brPill,
+-      child: Container(
+-        height: PosDimens.touch,
+-        padding: const EdgeInsets.symmetric(horizontal: PosDimens.gapLg),
+-        decoration: BoxDecoration(
+-          color: selected ? pos.accent : pos.surface,
+-          borderRadius: PosDimens.brPill,
+-          border: Border.all(color: selected ? pos.accent : pos.border),
+-        ),
+-        // `widthFactor` държи хапчето по ширината на текста: в `Wrap`
+-        // празното подравняване би го разпънало през целия ред.
+-        child: Center(
+-          widthFactor: 1,
+-          child: Text(
+-            label,
+-            style: context.type.titleSmall?.copyWith(
+-              color: selected ? PosColors.onAccent : pos.textDim,
++    return Padding(
++      padding: const EdgeInsetsDirectional.only(end: PosDimens.gapXs),
++      child: Semantics(
++        selected: selected,
++        button: true,
++        child: Material(
++          color: selected ? pos.accent : pos.surface2,
++          borderRadius: PosDimens.brSm,
++          clipBehavior: Clip.antiAlias,
++          animationDuration: const Duration(milliseconds: 180),
++          child: InkWell(
++            onTap: onTap,
++            borderRadius: PosDimens.brSm,
++            hoverColor: selected
++                ? PosColors.onAccent.withValues(alpha: 0.10)
++                : pos.accent.withValues(alpha: 0.08),
++            focusColor: pos.accentSoft,
++            child: Ink(
++              height: PosDimens.touch,
++              padding: const EdgeInsets.symmetric(horizontal: PosDimens.gapMd),
++              decoration: const BoxDecoration(borderRadius: PosDimens.brSm),
++              child: AnimatedContainer(
++                duration: const Duration(milliseconds: 180),
++                curve: Curves.easeOutCubic,
++                alignment: Alignment.center,
++                decoration: BoxDecoration(
++                  border: Border(
++                    bottom: BorderSide(
++                      color: selected ? pos.accent : Colors.transparent,
++                      width: 3,
++                    ),
++                  ),
++                ),
++                child: Text(
++                  label,
++                  maxLines: 1,
++                  style: context.type.titleSmall?.copyWith(
++                    color: selected ? PosColors.onAccent : pos.textDim,
++                    fontWeight: FontWeight.w600,
++                  ),
++                ),
++              ),
+             ),
+           ),
+         ),
+diff --git a/lib/shared/ui/catalog/pos_tile_grid.dart b/lib/shared/ui/catalog/pos_tile_grid.dart
+index e80bf71..8917c6a 100644
+--- a/lib/shared/ui/catalog/pos_tile_grid.dart
++++ b/lib/shared/ui/catalog/pos_tile_grid.dart
+@@ -15,6 +15,7 @@ class PosTileGrid extends StatelessWidget {
+   /// Колко широка е плочката, към която се стреми решетката.
+   final double target;
+   final double gap;
++  final ScrollController? controller;
+ 
+   const PosTileGrid({
+     super.key,
+@@ -23,6 +24,7 @@ class PosTileGrid extends StatelessWidget {
+     required this.tileHeight,
+     this.target = PosDimens.tileTarget,
+     this.gap = PosDimens.gap,
++    this.controller,
+   });
+ 
+   @override
+@@ -38,6 +40,10 @@ class PosTileGrid extends StatelessWidget {
+             (constraints.maxWidth - gap * (columns + 1)) / columns;
+ 
+         return GridView.builder(
++          controller: controller,
++          primary: controller == null ? null : false,
++          shrinkWrap: false,
++          clipBehavior: Clip.hardEdge,
+           padding: EdgeInsets.all(gap),
+           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+             crossAxisCount: columns,
+diff --git a/lib/widgets/navigation_rail/ui/app_navigation_rail.dart b/lib/widgets/navigation_rail/ui/app_navigation_rail.dart
+index 70bb3b8..1a835fb 100644
+--- a/lib/widgets/navigation_rail/ui/app_navigation_rail.dart
++++ b/lib/widgets/navigation_rail/ui/app_navigation_rail.dart
+@@ -141,51 +141,74 @@ class _RailButton extends StatelessWidget {
+ 
+     return Tooltip(
+       message: label,
+-      child: InkWell(
+-        onTap: onTap,
+-        borderRadius: PosDimens.brSm,
+-        child: Container(
+-          width: PosDimens.touch,
+-          height: PosDimens.touch,
+-          decoration: BoxDecoration(
+-            color: selected ? pos.accent : Colors.transparent,
++      waitDuration: const Duration(milliseconds: 400),
++      child: Semantics(
++        selected: selected,
++        button: true,
++        child: Material(
++          color: Colors.transparent,
++          child: InkWell(
++            onTap: onTap,
++            hoverColor: pos.accent.withValues(alpha: 0.10),
++            focusColor: pos.accentSoft,
+             borderRadius: PosDimens.brSm,
+-          ),
+-          child: Stack(
+-            children: [
+-              Center(
+-                child: Icon(
+-                  icon,
+-                  size: 24,
+-                  color: selected ? PosColors.onAccent : pos.textDim,
+-                ),
++            child: Ink(
++              width: PosDimens.touch,
++              height: PosDimens.touch,
++              decoration: BoxDecoration(
++                color: selected ? pos.accentSoft : Colors.transparent,
++                borderRadius: PosDimens.brSm,
+               ),
+-              if (badge > 0)
+-                Positioned(
+-                  top: 0,
+-                  right: 0,
+-                  child: Container(
+-                    constraints: const BoxConstraints(minWidth: 20),
+-                    padding: const EdgeInsets.symmetric(horizontal: 4),
+-                    decoration: BoxDecoration(
+-                      // Червено, не `accent`: задържаната поръчка е дълг, а
+-                      // лявата лента е по-далеч от погледа, отколкото беше
+-                      // количката.
+-                      color: pos.danger,
+-                      borderRadius: PosDimens.brPill,
+-                    ),
+-                    child: Text(
+-                      '$badge',
+-                      textAlign: TextAlign.center,
+-                      style: context.type.labelSmall?.copyWith(
+-                        height: 1.2,
+-                        fontWeight: FontWeight.w700,
+-                        color: PosColors.onAccent,
++              child: Stack(
++                children: [
++                  if (selected)
++                    PositionedDirectional(
++                      start: 0,
++                      top: PosDimens.gapMd,
++                      bottom: PosDimens.gapMd,
++                      child: Container(
++                        width: 3,
++                        decoration: BoxDecoration(
++                          color: pos.accent,
++                          borderRadius: PosDimens.brPill,
++                        ),
+                       ),
+                     ),
++                  Center(
++                    child: Icon(
++                      icon,
++                      size: 26,
++                      color: selected ? pos.accent : pos.textDim,
++                    ),
+                   ),
+-                ),
+-            ],
++                  if (badge > 0)
++                    Positioned(
++                      top: 0,
++                      right: 0,
++                      child: Container(
++                        constraints: const BoxConstraints(minWidth: 20),
++                        padding: const EdgeInsets.symmetric(horizontal: 4),
++                        decoration: BoxDecoration(
++                          // Червено, не `accent`: задържаната поръчка е дълг, а
++                          // лявата лента е по-далеч от погледа, отколкото беше
++                          // количката.
++                          color: pos.danger,
++                          borderRadius: PosDimens.brPill,
++                        ),
++                        child: Text(
++                          '$badge',
++                          textAlign: TextAlign.center,
++                          style: context.type.labelSmall?.copyWith(
++                            height: 1.2,
++                            fontWeight: FontWeight.w700,
++                            color: PosColors.onAccent,
++                          ),
++                        ),
++                      ),
++                    ),
++                ],
++              ),
++            ),
+           ),
+         ),
+       ),
+diff --git a/test/features/product_catalog/ui/catalog_view_modes_test.dart b/test/features/product_catalog/ui/catalog_view_modes_test.dart
+index 1549ec3..14820b3 100644
+--- a/test/features/product_catalog/ui/catalog_view_modes_test.dart
++++ b/test/features/product_catalog/ui/catalog_view_modes_test.dart
+@@ -1,3 +1,4 @@
++import 'dart:convert';
+ import 'dart:io';
+ 
+ import 'package:drift/native.dart';
+@@ -17,6 +18,27 @@ import 'package:pos/shared/providers/index.dart';
+ import 'package:pos/shared/services/settings_storage_service.dart';
+ import 'package:provider/provider.dart';
+ 
++class _HierarchySync extends ProductSyncService {
++  _HierarchySync(AppDatabase db)
++    : super(database: db, apiService: PosApiService());
++
++  @override
++  Map<String, String?> get groupParents => {
++    'Root': null,
++    'Основна': 'Root',
++    'Other': 'Root',
++    'Child A': 'Основна',
++    'Child B': 'Основна',
++    for (var i = 0; i < 20; i++) 'Extra $i': 'Root',
++  };
++
++  @override
++  bool catalogMatchesContext({
++    required int generation,
++    required String? profile,
++  }) => true;
++}
++
+ ProductEntity _row(String code) => ProductEntity(
+   itemCode: code,
+   itemName: code,
+@@ -35,10 +57,12 @@ ProductEntity _row(String code) => ProductEntity(
+ 
+ void main() {
+   late AppDatabase db;
++  late Directory settingsDir;
+ 
+   setUpAll(() async {
+     TestWidgetsFlutterBinding.ensureInitialized();
+     final tempDir = await Directory.systemTemp.createTemp('pos_catalog_test');
++    settingsDir = tempDir;
+ 
+     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+         .setMockMethodCallHandler(
+@@ -58,14 +82,19 @@ void main() {
+ 
+   tearDown(() => db.close());
+ 
+-  Future<ItemViewProvider> pump(WidgetTester tester) async {
++  Future<ItemViewProvider> pump(
++    WidgetTester tester, {
++    ProductSyncService? sync,
++  }) async {
+     final view = ItemViewProvider();
+ 
+     await tester.pumpWidget(
+       MultiProvider(
+         providers: [
+           ChangeNotifierProvider.value(value: view),
+-          ChangeNotifierProvider(create: (_) => ProductProvider(database: db)),
++          ChangeNotifierProvider(
++            create: (_) => ProductProvider(database: db, syncService: sync),
++          ),
+           ChangeNotifierProvider(create: (_) => CartProvider()),
+           ChangeNotifierProvider(
+             create: (_) => ProductSyncService(
+@@ -109,6 +138,28 @@ void main() {
+         .length;
+   }
+ 
++  test(
++    'search visibility is written to disk and read by a fresh provider',
++    () async {
++      final view = ItemViewProvider();
++      for (final shown in [false, true]) {
++        await view.setProductSearchShown(shown);
++        await GetStorage().save();
++        await GetStorage().queue.add(() async {});
++        final file = File(
++          '${settingsDir.path}${Platform.pathSeparator}GetStorage.gs',
++        );
++        final saved =
++            jsonDecode(await file.readAsString()) as Map<String, dynamic>;
++        expect(saved['product_search_shown'], shown);
++        final restored = ItemViewProvider(storage: SettingsStorageService());
++        expect(restored.productSearchShown, shown);
++        restored.dispose();
++      }
++      view.dispose();
++    },
++  );
++
+   testWidgets('каталогът показва решетката, без превключвател на изгледа', (
+     tester,
+   ) async {
+@@ -122,25 +173,304 @@ void main() {
+     expect(find.byIcon(Icons.view_list_rounded), findsNothing);
+   });
+ 
+-  testWidgets('скритото търсене изчезва и не оставя филтър', (tester) async {
+-    final view = await pump(tester);
+-    expect(find.byType(ProductSearch), findsOneWidget);
+-    // „Обнови“ е в хедъра, не до търсенето.
+-    expect(find.byType(CatalogRefreshButton), findsNothing);
++  testWidgets(
++    'Shown/Hidden updates immediately, frees space and clears the filter',
++    (tester) async {
++      final view = await pump(tester);
++      expect(find.byType(ProductSearch), findsOneWidget);
++      // „Обнови“ е в хедъра, не до търсенето.
++      expect(find.byType(CatalogRefreshButton), findsNothing);
+ 
+-    final products = Provider.of<ProductProvider>(
+-      tester.element(find.byType(ProductCatalogSection)),
+-      listen: false,
+-    );
+-    products.updateSearchQuery('BAR1');
+-    await tester.pumpAndSettle();
++      final products = Provider.of<ProductProvider>(
++        tester.element(find.byType(ProductCatalogSection)),
++        listen: false,
++      );
++      final searchHeight = tester.getSize(find.byType(ProductSearch)).height;
++      final categoryTop = tester.getRect(find.byType(ProductGroupSelector)).top;
++      final gridHeight = tester.getSize(find.byType(ProductGrid)).height;
++      await tester.enterText(find.byType(TextField), 'BAR1');
++      await tester.pumpAndSettle();
+ 
+-    await view.setProductSearchShown(false);
+-    await tester.pumpAndSettle();
+-    expect(find.byType(ProductSearch), findsNothing);
+-    expect(products.searchQuery, isEmpty);
+-    expect(find.byType(ProductCard), findsNWidgets(12));
+-  });
++      await view.setProductSearchShown(false);
++      await tester.pumpAndSettle();
++      expect(find.byType(ProductSearch), findsNothing);
++      expect(find.byType(TextField), findsNothing);
++      expect(products.searchQuery, isEmpty);
++      expect(products.filteredProducts, hasLength(12));
++      expect(
++        tester.getRect(find.byType(ProductGroupSelector)).top,
++        categoryTop - searchHeight,
++      );
++      expect(
++        tester.getSize(find.byType(ProductGrid)).height,
++        gridHeight + searchHeight,
++      );
++      await view.setProductSearchShown(true);
++      await tester.pumpAndSettle();
++      expect(find.byType(ProductSearch), findsOneWidget);
++      expect(
++        tester.widget<TextField>(find.byType(TextField)).controller!.text,
++        isEmpty,
++      );
++      expect(
++        tester.getRect(find.byType(ProductGroupSelector)).top,
++        categoryTop,
++      );
++      await tester.enterText(find.byType(TextField), 'BAR2');
++      await tester.pumpAndSettle();
++      expect(products.filteredProducts.map((p) => p.id), ['BAR2']);
++      expect(tester.takeException(), isNull);
++    },
++  );
++
++  testWidgets(
++    'search preference is written to disk and restored with fresh providers',
++    (tester) async {
++      var view = await pump(tester);
++      for (final shown in [false, true]) {
++        await view.setProductSearchShown(shown);
++        await tester.pumpAndSettle();
++        await tester.pumpWidget(const SizedBox.shrink());
++        view.dispose();
++        view = await pump(tester);
++        expect(view.productSearchShown, shown);
++        expect(
++          find.byType(ProductSearch),
++          shown ? findsOneWidget : findsNothing,
++        );
++        expect(tester.takeException(), isNull);
++      }
++      await tester.pumpWidget(const SizedBox.shrink());
++      view.dispose();
++    },
++  );
++
++  for (final mode in ItemViewMode.values) {
++    testWidgets('fixed header and category scroll reset in ${mode.name}', (
++      tester,
++    ) async {
++      tester.view.physicalSize = const Size(600, 600);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(tester.view.reset);
++      await db.replaceProducts([
++        for (var i = 0; i < 20; i++)
++          _row('EXTRA$i').copyWith(itemGroup: 'Extra $i'),
++        for (var i = 0; i < 90; i++)
++          _row('ITEM$i').copyWith(
++            itemGroup: i < 40
++                ? 'Child A'
++                : i < 80
++                ? 'Child B'
++                : 'Other',
++          ),
++      ]);
++      final sync = _HierarchySync(db);
++      final view = await pump(tester, sync: sync);
++      await view.setMode(mode);
++      await tester.pumpAndSettle();
++      await tester.ensureVisible(find.text('Основна'));
++      await tester.tap(find.text('Основна'));
++      await tester.pumpAndSettle();
++
++      final productScroll = find.descendant(
++        of: find.byType(ProductGrid),
++        matching: find.byType(Scrollable),
++      );
++      ScrollPosition position() =>
++          tester.state<ScrollableState>(productScroll).position;
++      final header = [
++        find.byType(ProductSearch),
++        find.byType(ProductGroupSelector),
++        find.byType(DropdownButton<String>),
++      ];
++      final before = header.map(tester.getRect).toList();
++      final cardSize = tester.getSize(find.byType(ProductCard).first);
++      final fixedHeader = find.byKey(const ValueKey('catalog-fixed-header'));
++      final productViewport = find.byKey(
++        const ValueKey('catalog-product-viewport'),
++      );
++      void checkRegions() {
++        final headerRect = tester.getRect(fixedHeader);
++        final viewportRect = tester.getRect(productViewport);
++        expect(viewportRect.top, headerRect.bottom);
++        expect(tester.getRect(find.byType(ProductGrid)), viewportRect);
++        expect(
++          tester.widget<Material>(fixedHeader).clipBehavior,
++          Clip.hardEdge,
++        );
++        expect(
++          tester.widget<Material>(productViewport).clipBehavior,
++          Clip.hardEdge,
++        );
++        expect(
++          find.ancestor(
++            of: find.byType(DropdownButton<String>),
++            matching: find.byType(Scrollable),
++          ),
++          findsNothing,
++        );
++        expect(
++          find.ancestor(of: productScroll, matching: find.byType(Scrollable)),
++          findsNothing,
++        );
++        expect(
++          find.descendant(of: fixedHeader, matching: find.byType(ProductGrid)),
++          findsNothing,
++        );
++      }
++
++      checkRegions();
++      expect(
++        tester.getRect(find.byType(ProductCard).first).top,
++        closeTo(
++          tester.getRect(productViewport).top +
++              (mode == ItemViewMode.compact ? 4 : 8),
++          0.01,
++        ),
++      );
++      final scrollable = tester.widget<Scrollable>(productScroll);
++      expect(scrollable.controller, isNotNull);
++      expect(scrollable.controller!.keepScrollOffset, isFalse);
++      expect(scrollable.controller!.positions.length, 1);
++      expect(
++        find.ancestor(
++          of: find.byType(ProductSearch),
++          matching: find.byType(Scrollable),
++        ),
++        findsNothing,
++      );
++      expect(
++        find.ancestor(
++          of: find.byType(ProductGroupSelector),
++          matching: find.byType(Scrollable),
++        ),
++        findsNothing,
++      );
++      await tester.drag(productScroll, const Offset(0, -230));
++      await tester.pumpAndSettle();
++      expect(position().pixels, greaterThan(0));
++      checkRegions();
++      for (var i = 0; i < header.length; i++) {
++        expect(tester.getRect(header[i]), before[i]);
++      }
++      final gridBeforeMenu = tester.getRect(find.byType(ProductGrid));
++      await tester.tap(find.byType(DropdownButton<String>));
++      await tester.pumpAndSettle();
++      expect(tester.getRect(find.byType(ProductGrid)), gridBeforeMenu);
++      for (var i = 0; i < header.length; i++) {
++        expect(tester.getRect(header[i]), before[i]);
++      }
++      await tester.tap(find.text('Child A').last);
++      await tester.pumpAndSettle();
++      expect(position().pixels, 0);
++      expect(tester.getSize(find.byType(ProductCard).first), cardSize);
++      expect(
++        tester.getTopLeft(find.byType(ProductCard).first).dy,
++        greaterThanOrEqualTo(
++          tester.getRect(find.byType(ProductGroupSelector)).bottom,
++        ),
++      );
++      expect(
++        tester.getBottomLeft(find.byType(ProductCard).first).dy,
++        lessThanOrEqualTo(tester.getRect(find.byType(ProductGrid)).bottom),
++      );
++
++      await tester.drag(productScroll, const Offset(0, -190));
++      await tester.pumpAndSettle();
++      await tester.ensureVisible(find.text('Other'));
++      await tester.tap(find.text('Other'));
++      await tester.pumpAndSettle();
++      expect(position().pixels, 0);
++      await tester.ensureVisible(find.text('Основна'));
++      await tester.tap(find.text('Основна'));
++      await tester.pumpAndSettle();
++      expect(
++        position().pixels,
++        0,
++        reason: 'previous category offsets must not be restored',
++      );
++
++      // Change category while the old list is still moving, without waiting
++      // for a rebuild or for the ballistic scroll to settle.
++      await tester.fling(productScroll, const Offset(0, -200), 1000);
++      final activePosition = position();
++      expect(activePosition.pixels, greaterThan(0));
++      final products = tester
++          .element(find.byType(ProductGrid))
++          .read<ProductProvider>();
++      products.selectGroup('Child B');
++      expect(
++        activePosition.pixels,
++        0,
++        reason: 'the old scroll activity must stop before the first new frame',
++      );
++      await tester.pump();
++      expect(position(), same(activePosition));
++      expect(position().pixels, 0);
++      final gridTop = tester.getRect(find.byType(ProductGrid)).top;
++      final controlsBottom = tester
++          .getRect(find.byType(ProductGroupSelector))
++          .bottom;
++      expect(gridTop, controlsBottom);
++      expect(
++        tester.getRect(find.byType(ProductCard).first).top,
++        closeTo(gridTop + (mode == ItemViewMode.compact ? 4 : 8), 0.01),
++      );
++      await tester.pumpAndSettle();
++      expect(position().pixels, 0);
++      await tester.drag(productScroll, const Offset(0, -110));
++      await tester.pumpAndSettle();
++      final offsetBeforeCartUpdate = position().pixels;
++      expect(offsetBeforeCartUpdate, greaterThan(0));
++      tester
++          .element(find.byType(ProductGrid))
++          .read<CartProvider>()
++          .addProduct(products.filteredProducts.first);
++      await tester.pump();
++      expect(position().pixels, offsetBeforeCartUpdate);
++      // Reload while scrolled: the first frame with products must start at
++      // the viewport origin rather than reusing a detached scroll position.
++      await products.refreshProducts();
++      await tester.pumpAndSettle();
++      expect(position().pixels, 0);
++      checkRegions();
++      expect(
++        tester.getRect(find.byType(ProductCard).first).top,
++        closeTo(
++          tester.getRect(productViewport).top +
++              (mode == ItemViewMode.compact ? 4 : 8),
++          0.01,
++        ),
++      );
++      final controlsBeforeHiding = tester.getRect(
++        find.byType(ProductGroupSelector),
++      );
++      final searchHeight = tester.getSize(find.byType(ProductSearch)).height;
++      await view.setProductSearchShown(false);
++      await tester.pumpAndSettle();
++      expect(find.byType(ProductSearch), findsNothing);
++      final hiddenControls = tester.getRect(find.byType(ProductGroupSelector));
++      final hiddenDropdown = tester.getRect(
++        find.byType(DropdownButton<String>),
++      );
++      expect(hiddenControls.top, controlsBeforeHiding.top - searchHeight);
++      await tester.drag(productScroll, const Offset(0, -180));
++      await tester.pumpAndSettle();
++      expect(position().pixels, greaterThan(0));
++      expect(tester.getRect(find.byType(ProductGroupSelector)), hiddenControls);
++      expect(
++        tester.getRect(find.byType(DropdownButton<String>)),
++        hiddenDropdown,
++      );
++      products.selectGroup('Child A');
++      await tester.pumpAndSettle();
++      expect(position().pixels, 0);
++      checkRegions();
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++      sync.dispose();
++    });
++  }
+ 
+   testWidgets('списъкът показва артикулите един под друг', (tester) async {
+     final view = await pump(tester);
+diff --git a/test/features/product_catalog/ui/product_group_selector_test.dart b/test/features/product_catalog/ui/product_group_selector_test.dart
+index 6acc966..96f7c46 100644
+--- a/test/features/product_catalog/ui/product_group_selector_test.dart
++++ b/test/features/product_catalog/ui/product_group_selector_test.dart
+@@ -1,6 +1,7 @@
+ import 'dart:io';
+ 
+ import 'package:drift/native.dart';
++import 'package:flutter/gestures.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter_localizations/flutter_localizations.dart';
+@@ -14,6 +15,31 @@ import 'package:pos/shared/l10n/index.dart';
+ import 'package:pos/shared/services/settings_storage_service.dart';
+ import 'package:provider/provider.dart';
+ 
++class _HierarchySync extends ProductSyncService {
++  final int extraRoots;
++  _HierarchySync(AppDatabase db, {this.extraRoots = 0})
++    : super(database: db, apiService: PosApiService());
++
++  @override
++  Map<String, String?> get groupParents => {
++    'Root': null,
++    'Основна': 'Root',
++    'Производство': 'Root',
++    'Деликатеси': 'Основна',
++    'Месо': 'Основна',
++    'Телешко': 'Месо',
++    'Много дълго наименование на подкатегория за проверка': 'Основна',
++    'Заготовки': 'Производство',
++    for (var i = 0; i < extraRoots; i++) 'Extra $i': 'Root',
++  };
++
++  @override
++  bool catalogMatchesContext({
++    required int generation,
++    required String? profile,
++  }) => true;
++}
++
+ ProductEntity _row(String code, String group) => ProductEntity(
+   itemCode: code,
+   itemName: code,
+@@ -59,12 +85,16 @@ void main() {
+     for (var i = 0; i < count; i++) _row('ITEM$i', 'Група $i'),
+   ]);
+ 
+-  Future<void> pump(WidgetTester tester) async {
++  Future<void> pump(
++    WidgetTester tester, {
++    ProductSyncService? sync,
++    double width = 900,
++  }) async {
+     await tester.pumpWidget(
+       ChangeNotifierProvider(
+-        create: (_) => ProductProvider(database: db),
++        create: (_) => ProductProvider(database: db, syncService: sync),
+         child: MaterialApp(
+-          theme: AppTheme.dark,
++          theme: AppTheme.light,
+           localizationsDelegates: const [
+             AppLocalizations.delegate,
+             GlobalMaterialLocalizations.delegate,
+@@ -73,8 +103,8 @@ void main() {
+           ],
+           supportedLocales: AppLocalizations.supportedLocales,
+           locale: const Locale('bg'),
+-          home: const Scaffold(
+-            body: SizedBox(width: 900, child: ProductGroupSelector()),
++          home: Scaffold(
++            body: SizedBox(width: width, child: const ProductGroupSelector()),
+           ),
+         ),
+       ),
+@@ -85,15 +115,15 @@ void main() {
+   ScrollPosition position(WidgetTester tester) =>
+       tester.state<ScrollableState>(find.byType(Scrollable)).position;
+ 
+-  testWidgets('групите, които се събират на два реда, не се скролват', (
++  testWidgets('групите, които се събират на един ред, не се скролват', (
+     tester,
+   ) async {
+-    await seed(5);
++    await seed(3);
+     await pump(tester);
+ 
+-    // Всичките пет групи са на екрана, нищо не е скрито.
+-    expect(find.text('Всички'), findsNothing);
+-    for (var i = 0; i < 5; i++) {
++    // Всички табове се побират заедно с „Всички“.
++    expect(find.text('Всички'), findsOneWidget);
++    for (var i = 0; i < 3; i++) {
+       expect(find.text('Група $i'), findsOneWidget);
+     }
+     // Един ред хапчета: лентата е точно толкова висока.
+@@ -101,7 +131,7 @@ void main() {
+     expect(position(tester).maxScrollExtent, 0);
+   });
+ 
+-  testWidgets('групата се избира и се отменя със същото хапче', (tester) async {
++  testWidgets('групата се избира и се отменя с Всички', (tester) async {
+     await seed(5);
+     await pump(tester);
+     final products = tester
+@@ -115,17 +145,288 @@ void main() {
+     await tester.pumpAndSettle();
+     expect(products.selectedGroup, 'Група 2');
+ 
+-    await tester.tap(find.text('Група 2'));
++    await tester.tap(find.text('Всички'));
+     await tester.pumpAndSettle();
+     expect(products.selectedGroup, ProductProvider.allGroups);
+   });
+ 
+-  testWidgets('над два реда групи лентата се плъзга', (tester) async {
++  testWidgets(
++    'основните табове и dropdown филтрират и нулират подкатегорията',
++    (tester) async {
++      await db.replaceProducts([
++        _row('D', 'Деликатеси'),
++        _row('M', 'Месо'),
++        _row('T', 'Телешко'),
++        _row('P', 'Основна'),
++        _row('Z', 'Заготовки'),
++      ]);
++      final sync = _HierarchySync(db);
++      await pump(tester, sync: sync);
++      final products = tester
++          .element(find.byType(ProductGroupSelector))
++          .read<ProductProvider>();
++      Set<String> visible() =>
++          products.filteredProducts.map((p) => p.id).toSet();
++      final tabs = find.byType(SingleChildScrollView);
++      expect(find.byType(DropdownButton<String>), findsNothing);
++      await tester.tap(find.text('Основна'));
++      await tester.pumpAndSettle();
++      expect(visible(), {'D', 'M', 'T', 'P'});
++      expect(
++        find.descendant(of: tabs, matching: find.text('Деликатеси')),
++        findsNothing,
++      );
++      expect(
++        find.descendant(of: tabs, matching: find.text('Производство')),
++        findsOneWidget,
++      );
++
++      Future<void> choose(String label) async {
++        await tester.tap(find.byType(DropdownButton<String>));
++        await tester.pumpAndSettle();
++        await tester.tap(find.text(label).last);
++        await tester.pumpAndSettle();
++      }
++
++      await choose('Деликатеси');
++      expect(visible(), {'D'});
++      await choose('Месо');
++      expect(visible(), {'M', 'T'});
++      await choose('Месо › Телешко');
++      expect(visible(), {'T'});
++      await choose('Всички продукти');
++      expect(visible(), {'D', 'M', 'T', 'P'});
++      await choose('Деликатеси');
++      await tester.tap(find.text('Производство'));
++      await tester.pumpAndSettle();
++      expect(visible(), {'Z'});
++      expect(
++        tester
++            .widget<DropdownButton<String>>(find.byType(DropdownButton<String>))
++            .value,
++        'Производство',
++      );
++      await tester.tap(find.text('Основна'));
++      await tester.pumpAndSettle();
++      expect(
++        tester
++            .widget<DropdownButton<String>>(find.byType(DropdownButton<String>))
++            .value,
++        'Основна',
++      );
++      await tester.tap(find.text('Всички'));
++      await tester.pumpAndSettle();
++      expect(find.byType(DropdownButton<String>), findsNothing);
++      expect(visible(), {'D', 'M', 'T', 'P', 'Z'});
++      expect(tester.takeException(), isNull);
++      tester.view.physicalSize = const Size(320, 600);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(tester.view.reset);
++      products.selectGroup('Деликатеси');
++      await tester.pumpAndSettle();
++      await choose('Месо › Телешко');
++      expect(visible(), {'T'});
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++      sync.dispose();
++    },
++  );
++
++  testWidgets('много категории се превъртат хоризонтално в един ред', (
++    tester,
++  ) async {
+     await seed(40);
+     await pump(tester);
+ 
+     expect(position(tester).maxScrollExtent, greaterThan(0));
+-    // Два реда хапчета плюс разстоянието между тях и рамката на лентата.
+-    expect(tester.getSize(find.byType(ProductGroupSelector)).height, 121);
++    expect(position(tester).axis, Axis.horizontal);
++    expect(tester.getSize(find.byType(ProductGroupSelector)).height, 65);
++    await tester.drag(
++      find.byType(SingleChildScrollView),
++      const Offset(-400, 0),
++    );
++    await tester.pumpAndSettle();
++    expect(position(tester).pixels, greaterThan(0));
++    expect(tester.takeException(), isNull);
+   });
++
++  for (final extraRoots in [0, 20]) {
++    testWidgets('measured layout resizes with $extraRoots extra categories', (
++      tester,
++    ) async {
++      tester.view.physicalSize = const Size(1000, 700);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(tester.view.reset);
++      await db.replaceProducts([
++        _row('D', 'Деликатеси'),
++        _row('Z', 'Заготовки'),
++        for (var i = 0; i < extraRoots; i++) _row('E$i', 'Extra $i'),
++      ]);
++      final sync = _HierarchySync(db, extraRoots: extraRoots);
++      await pump(tester, sync: sync, width: double.infinity);
++      final products = tester
++          .element(find.byType(ProductGroupSelector))
++          .read<ProductProvider>();
++      products.selectGroup('Деликатеси');
++      await tester.pumpAndSettle();
++      final tabs = find.byType(SingleChildScrollView);
++      final dropdown = find.byType(DropdownButton<String>);
++      void checkLayout(bool inline) {
++        final tabRect = tester.getRect(tabs);
++        final dropRect = tester.getRect(dropdown);
++        if (inline) {
++          expect((tabRect.center.dy - dropRect.center.dy).abs(), lessThan(2));
++          expect(dropRect.left, greaterThanOrEqualTo(tabRect.right));
++        } else {
++          expect(dropRect.top, greaterThanOrEqualTo(tabRect.bottom));
++        }
++        expect(
++          dropRect.width,
++          closeTo(tester.view.physicalSize.width - 16, 0.01),
++        );
++        expect(
++          dropRect.right,
++          lessThanOrEqualTo(tester.view.physicalSize.width),
++        );
++        expect(products.selectedGroup, 'Деликатеси');
++        expect(products.filteredProducts.map((p) => p.id), ['D']);
++        expect(tester.takeException(), isNull);
++      }
++
++      checkLayout(false);
++      if (extraRoots > 0) {
++        expect(position(tester).maxScrollExtent, greaterThan(0));
++      }
++      tester.view.physicalSize = const Size(320, 700);
++      await tester.pumpAndSettle();
++      checkLayout(false);
++      final selected = find.descendant(
++        of: tabs,
++        matching: find.text('Основна'),
++      );
++      final selectedRect = tester.getRect(selected);
++      expect(
++        selectedRect.left,
++        greaterThanOrEqualTo(tester.getRect(tabs).left),
++      );
++      expect(selectedRect.right, lessThanOrEqualTo(tester.getRect(tabs).right));
++      tester.view.physicalSize = const Size(1000, 700);
++      await tester.pumpAndSettle();
++      checkLayout(false);
++      await tester.pumpWidget(const SizedBox.shrink());
++      sync.dispose();
++    });
++  }
++
++  testWidgets(
++    'wheel and mouse drag scroll categories; selected tab is revealed',
++    (tester) async {
++      await seed(40);
++      await pump(tester);
++      final tabs = find.byType(SingleChildScrollView);
++      await tester.sendEventToBinding(
++        PointerScrollEvent(
++          position: tester.getCenter(tabs),
++          scrollDelta: const Offset(0, 160),
++        ),
++      );
++      await tester.pumpAndSettle();
++      expect(position(tester).pixels, greaterThan(0));
++      final previous = position(tester).pixels;
++      await tester.drag(
++        tabs,
++        const Offset(-180, 0),
++        kind: PointerDeviceKind.mouse,
++      );
++      await tester.pumpAndSettle();
++      expect(position(tester).pixels, greaterThan(previous));
++      final beforeTrackpad = position(tester).pixels;
++      final trackpad = await tester.createGesture(
++        kind: PointerDeviceKind.trackpad,
++      );
++      final center = tester.getCenter(tabs);
++      await trackpad.panZoomStart(center);
++      await trackpad.panZoomUpdate(center, pan: const Offset(-40, 0));
++      await trackpad.panZoomUpdate(center, pan: const Offset(-180, 0));
++      await trackpad.panZoomEnd();
++      await tester.pumpAndSettle();
++      expect(position(tester).pixels, greaterThan(beforeTrackpad));
++      final products = tester
++          .element(find.byType(ProductGroupSelector))
++          .read<ProductProvider>();
++      products.selectGroup('Група 9');
++      await tester.pumpAndSettle();
++      final rect = tester.getRect(find.text('Група 9'));
++      final viewport = tester.getRect(tabs);
++      expect(rect.left, greaterThanOrEqualTo(viewport.left));
++      expect(rect.right, lessThanOrEqualTo(viewport.right));
++      expect(tester.takeException(), isNull);
++    },
++  );
++
++  testWidgets(
++    'Plasment uses a wide second row and other categories stay inline',
++    (tester) async {
++      tester.view.physicalSize = const Size(700, 600);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(tester.view.reset);
++      await db.replaceProducts([
++        _row('Z', 'Заготовки'),
++        _row('D', 'Деликатеси'),
++        _row('L', 'Много дълго наименование на подкатегория за проверка'),
++      ]);
++      final sync = _HierarchySync(db);
++      await pump(tester, sync: sync, width: double.infinity);
++      final products = tester
++          .element(find.byType(ProductGroupSelector))
++          .read<ProductProvider>();
++      products.selectGroup('Производство');
++      await tester.pumpAndSettle();
++      final dropdown = find.byType(DropdownButton<String>);
++      final productionRect = tester.getRect(dropdown);
++      for (final selected in [
++        'Основна',
++        'Много дълго наименование на подкатегория за проверка',
++        'Производство',
++      ]) {
++        products.selectGroup(selected);
++        await tester.pumpAndSettle();
++        final rect = tester.getRect(dropdown);
++        if (selected == 'Производство') {
++          expect(rect, productionRect);
++        } else {
++          expect(rect.width, 684);
++          expect(
++            rect.top,
++            greaterThanOrEqualTo(
++              tester.getRect(find.byType(SingleChildScrollView)).bottom,
++            ),
++          );
++        }
++        expect(tester.takeException(), isNull);
++      }
++      tester.view.physicalSize = const Size(320, 600);
++      products.selectGroup('Основна');
++      await tester.pumpAndSettle();
++      final headerRect = tester.getRect(find.byType(ProductGroupSelector));
++      final button = tester.widget<DropdownButton<String>>(dropdown);
++      expect(button.menuWidth, 304);
++      expect(button.itemHeight, isNull);
++      await tester.tap(dropdown);
++      await tester.pumpAndSettle();
++      expect(tester.getRect(find.byType(ProductGroupSelector)), headerRect);
++      final longLabel = find
++          .text('Много дълго наименование на подкатегория за проверка')
++          .last;
++      expect(tester.widget<Text>(longLabel).maxLines, 2);
++      expect(tester.widget<Text>(longLabel).overflow, TextOverflow.clip);
++      expect(tester.getSize(longLabel).height, greaterThan(30));
++      await tester.tap(longLabel);
++      await tester.pumpAndSettle();
++      expect(products.filteredProducts.map((p) => p.id), ['L']);
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++      sync.dispose();
++    },
++  );
+ }
